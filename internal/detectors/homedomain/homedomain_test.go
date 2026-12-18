@@ -2,6 +2,8 @@ package homedomain
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -534,5 +536,99 @@ func TestCorpus(t *testing.T) {
 		if !used[filepath.Base(f)] {
 			t.Errorf("fixture %s has no labeled case", filepath.Base(f))
 		}
+	}
+}
+
+// TestHomeDomainMalformedDuplicateAndBOMTOML covers issue #145: malformed TOML,
+// duplicate keys, duplicate [[CURRENCIES]] blocks, deeply nested tables, and
+// UTF-8 BOM-prefixed stellar.toml payloads. UTF-8 BOM is stripped by
+// tomldoc.Parse before tokenization, while evidence always records the SHA-256
+// hash of the raw fetched payload bytes.
+func TestHomeDomainMalformedDuplicateAndBOMTOML(t *testing.T) {
+	otherIssuer := "GSECONDISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	deepNested := "x = " + strings.Repeat("{a=", 64) + "1" + strings.Repeat("}", 64)
+
+	cases := []struct {
+		name         string
+		body         []byte
+		wantListed   bool
+		wantReason   string
+		wantEntries  string
+		wantParseErr bool
+	}{
+		{
+			name:       "utf8_bom_prefixed_listed",
+			body:       append([]byte("\xef\xbb\xbf"), []byte(fmt.Sprintf("[[CURRENCIES]]\ncode=\"USDC\"\nissuer=\"%s\"\n", issuer))...),
+			wantListed: true,
+		},
+		{
+			name:        "utf8_bom_prefixed_unlisted",
+			body:        append([]byte("\xef\xbb\xbf"), []byte(fmt.Sprintf("[[CURRENCIES]]\ncode=\"USDC\"\nissuer=\"%s\"\n", otherIssuer))...),
+			wantReason:  ReasonNotListed,
+			wantEntries: "1",
+		},
+		{
+			name:         "malformed_syntax_truncated_value",
+			body:         []byte("[[CURRENCIES]]\ncode = \"USDC\"\nissuer = "),
+			wantReason:   ReasonUnparsable,
+			wantParseErr: true,
+		},
+		{
+			name:         "duplicate_key_in_currency_table",
+			body:         []byte(fmt.Sprintf("[[CURRENCIES]]\ncode = \"USDC\"\ncode = \"EURC\"\nissuer = \"%s\"\n", issuer)),
+			wantReason:   ReasonUnparsable,
+			wantParseErr: true,
+		},
+		{
+			name:        "duplicate_currencies_blocks_neither_matches",
+			body:        []byte(fmt.Sprintf("[[CURRENCIES]]\ncode=\"EURC\"\nissuer=\"%s\"\n[[CURRENCIES]]\ncode=\"USDC\"\nissuer=\"%s\"\n", otherIssuer, otherIssuer)),
+			wantReason:  ReasonNotListed,
+			wantEntries: "2",
+		},
+		{
+			name:         "deeply_nested_inline_tables",
+			body:         []byte(deepNested),
+			wantReason:   ReasonUnparsable,
+			wantParseErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, parseErr := parseCurrencies(tc.body)
+			if tc.wantParseErr && parseErr == nil {
+				t.Fatalf("expected parse error for %s", tc.name)
+			}
+			if !tc.wantParseErr && parseErr != nil {
+				t.Fatalf("unexpected parse error for %s: %v", tc.name, parseErr)
+			}
+
+			if tc.wantListed {
+				r, err := Detect(okInput(tc.body))
+				if err != nil || len(r.Evidence) != 0 || len(r.NotChecked) != 0 {
+					t.Fatalf("expected listed (no negative evidence), got %+v, %v", r, err)
+				}
+				return
+			}
+
+			e := one(t, okInput(tc.body))
+			if got := fact(t, e, "reason"); got != tc.wantReason {
+				t.Fatalf("reason = %q, want %q", got, tc.wantReason)
+			}
+			if tc.wantEntries != "" {
+				if got := fact(t, e, "currency_entries"); got != tc.wantEntries {
+					t.Errorf("currency_entries = %q, want %q", got, tc.wantEntries)
+				}
+			}
+
+			rawSum := sha256.Sum256(tc.body)
+			wantSHA := hex.EncodeToString(rawSum[:])
+			if got := fact(t, e, "toml_sha256"); got != wantSHA {
+				t.Errorf("toml_sha256 = %q, want raw payload SHA-256 %q", got, wantSHA)
+			}
+			if len(e.Artifacts) != 1 || e.Artifacts[0].SHA256 != wantSHA {
+				t.Fatalf("artifact SHA-256 = %+v, want %q", e.Artifacts, wantSHA)
+			}
+		})
 	}
 }

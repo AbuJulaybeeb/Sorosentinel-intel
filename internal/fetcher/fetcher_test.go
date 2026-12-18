@@ -519,3 +519,75 @@ func TestFetcherSizeCapAndSlowlorisTimeout(t *testing.T) {
 		}
 	})
 }
+
+// TestFetcherBlocksIPv4PrivateRanges covers issue #141: IPv4 loopback
+// (127.0.0.0/8), RFC1918 private ranges (10.0.0.0/8, 172.16.0.0/12,
+// 192.168.0.0/16), and link-local / cloud metadata (169.254.169.254) are
+// refused by IsPublic, by the dialer Control hook before any outbound socket
+// connects, and by checkURL for literal URLs. SSRF refusals classify as
+// ErrBlocked rather than transient network errors.
+func TestFetcherBlocksIPv4PrivateRanges(t *testing.T) {
+	targets := []struct {
+		name string
+		ip   string
+	}{
+		{name: "loopback_start", ip: "127.0.0.1"},
+		{name: "loopback_high", ip: "127.255.255.254"},
+		{name: "rfc1918_10_start", ip: "10.0.0.1"},
+		{name: "rfc1918_10_high", ip: "10.255.255.254"},
+		{name: "rfc1918_172_start", ip: "172.16.0.1"},
+		{name: "rfc1918_172_high", ip: "172.31.255.254"},
+		{name: "rfc1918_192_168", ip: "192.168.1.1"},
+		{name: "cloud_metadata", ip: "169.254.169.254"},
+		{name: "link_local", ip: "169.254.0.1"},
+	}
+
+	for _, tc := range targets {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := netip.MustParseAddr(tc.ip)
+			if IsPublic(addr) {
+				t.Fatalf("IsPublic(%s) = true, want false", tc.ip)
+			}
+
+			dialTo := net.JoinHostPort(tc.ip, "443")
+			var accepts atomic.Int64
+			if ln, err := net.Listen("tcp4", net.JoinHostPort(tc.ip, "0")); err == nil {
+				dialTo = ln.Addr().String()
+				go func() {
+					for {
+						c, err := ln.Accept()
+						if err != nil {
+							return
+						}
+						accepts.Add(1)
+						c.Close()
+					}
+				}()
+				t.Cleanup(func() { ln.Close() })
+			}
+
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Write([]byte("secret"))
+			}))
+			t.Cleanup(srv.Close)
+			tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig
+			f := New(WithRootCAs(tlsCfg), WithTestServer(dialTo, IsPublic))
+
+			_, err := f.Get(context.Background(), "https://example.com/.well-known/stellar.toml")
+			if !errors.Is(err, ErrBlocked) {
+				t.Fatalf("dial %s: want ErrBlocked, got %v", dialTo, err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("dial %s: SSRF refusal misclassified as transient timeout: %v", dialTo, err)
+			}
+			if n := accepts.Load(); n != 0 {
+				t.Fatalf("%s accepted %d TCP connections, want 0", dialTo, n)
+			}
+
+			literalURL := "https://" + tc.ip + "/.well-known/stellar.toml"
+			if _, err := New().Get(context.Background(), literalURL); !errors.Is(err, ErrBlocked) {
+				t.Fatalf("%s: want ErrBlocked, got %v", literalURL, err)
+			}
+		})
+	}
+}
