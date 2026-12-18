@@ -53,6 +53,12 @@ func Apply(prev *Verdict, entityID int64, d Decision, actor string) (next Verdic
 	if entityID <= 0 || actor == "" || d.RuleID == "" || d.AsOf.IsZero() {
 		return Verdict{}, Event{}, false, errors.New("verdict: incomplete decision")
 	}
+	if len(d.EvidenceIDs) == 0 {
+		return Verdict{}, Event{}, false, ErrNoEvidence
+	}
+	if _, err := signal.ToPublic(d.Level); err != nil {
+		return Verdict{}, Event{}, false, err
+	}
 	if prev != nil && prev.EntityID != entityID {
 		return Verdict{}, Event{}, false, errors.New("verdict: entity mismatch")
 	}
@@ -125,6 +131,9 @@ func SetStatus(prev Verdict, status Status, actor, reason string) (Verdict, Even
 	}
 	if status != Active && status != Revoked {
 		return Verdict{}, Event{}, errors.New("verdict: unknown status")
+	}
+	if status == Active && len(prev.EvidenceIDs) == 0 {
+		return Verdict{}, Event{}, ErrNoEvidence
 	}
 	prev.EvidenceIDs = slices.Clone(prev.EvidenceIDs)
 	prev.SuppressedFingerprints = slices.Clone(prev.SuppressedFingerprints)
